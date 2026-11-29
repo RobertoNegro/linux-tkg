@@ -14,17 +14,22 @@ Design notes:
   slow-path loop in vcpu_run(), sharing one consume-once timestamp,
   so every host-side exit-to-entry interval is compensated exactly
   once.
+- Compensation subtracts the host interval, scaled into the guest
+  domain, from the TSC offset (adjust_tsc_offset_guest(), since the
+  host helper WARNs on negative adjustments under TSC scaling).
+- Intervals over ~100 us are discarded: they are blocking in disguise
+  (major page faults, preemption, scheduling delays), not exit
+  handling, and hiding them would skew this vCPU's TSC against the
+  others.
 - Never hides blocking sleeps (HLT etc.), never crosses the
   kernel/userspace boundary (emulated device timing unchanged),
   never touches nested (L2) or hardware-protected TSC state.
-- The added per-entry cost (~2 RDTSC + one TSC-offset write) falls
-  inside the next measured interval, i.e. it is self-compensating.
 
 Signed-off-by: dmfrpro <dmfr2021y@gmail.com>
 ---
- arch/x86/include/asm/kvm_host.h | 1 +
- arch/x86/kvm/x86.c              | 38 ++++++++++++++++++++++++++++++++++++++
- 2 files changed, 39 insertions(+)
+ arch/x86/include/asm/kvm_host.h |  1 +
+ arch/x86/kvm/x86.c              | 59 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 60 insertions(+)
 
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 index e97f2ef6d..5ac55e01c 100644
@@ -39,10 +44,10 @@ index e97f2ef6d..5ac55e01c 100644
  	u64 last_host_tsc;
  	u64 tsc_offset_adjustment;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index 56a19a726..f3ee8a04f 100644
+index 56a19a726..836625ce4 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -8058,6 +8058,38 @@ static void kvm_vcpu_reload_apic_access_page(struct kvm_vcpu *vcpu)
+@@ -8058,6 +8058,59 @@ static void kvm_vcpu_reload_apic_access_page(struct kvm_vcpu *vcpu)
   * exiting to the userspace.  Otherwise, the value will be returned to the
   * userspace.
   */
@@ -60,11 +65,18 @@ index 56a19a726..f3ee8a04f 100644
 + * Never touches nested (L2) or hardware-protected TSC state, never
 + * hides blocking sleeps (HLT etc.), and never crosses the
 + * kernel/userspace boundary, so emulated device timing is unchanged.
++ *
++ * Intervals longer than STEALTH_MAX_HIDE_CYCLES are not exit handling
++ * but blocking in disguise (major page faults, vCPU preemption or other
++ * scheduling delays); hiding them would freeze this vCPU's TSC while
++ * the others advance, so they are deliberately left visible.
 + */
++#define STEALTH_MAX_HIDE_CYCLES	300000ULL /* ~100 us at 3 GHz */
++
 +static void stealth_hide_exit_time(struct kvm_vcpu *vcpu)
 +{
 +	u64 t_exit = vcpu->arch.stealth_tsc_exit;
-+	u64 now;
++	u64 now, delta;
 +
 +	if (!t_exit)
 +		return;
@@ -74,14 +86,28 @@ index 56a19a726..f3ee8a04f 100644
 +		return;
 +
 +	now = rdtsc();
-+	if (now >= t_exit)
-+		adjust_tsc_offset_host(vcpu, now - t_exit);
++	if (now < t_exit)
++		return;
++
++	delta = now - t_exit;
++	if (delta > STEALTH_MAX_HIDE_CYCLES)
++		return;
++
++	/*
++	 * Move the guest TSC back by the host interval, scaled into the
++	 * guest domain.  adjust_tsc_offset_host() cannot be used here: it
++	 * WARNs on the required negative adjustment when TSC scaling is
++	 * active.
++	 */
++	adjust_tsc_offset_guest(vcpu,
++				-(s64)kvm_scale_tsc(delta,
++						    vcpu->arch.l1_tsc_scaling_ratio));
 +}
 +
  static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
  {
  	int r;
-@@ -8378,7 +8410,9 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
+@@ -8378,7 +8431,9 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
  		WARN_ON_ONCE((kvm_vcpu_apicv_activated(vcpu) != kvm_vcpu_apicv_active(vcpu)) &&
  			     (kvm_get_apic_mode(vcpu) != LAPIC_MODE_DISABLED));
  
@@ -91,7 +117,7 @@ index 56a19a726..f3ee8a04f 100644
  		if (likely(exit_fastpath != EXIT_FASTPATH_REENTER_GUEST))
  			break;
  
-@@ -8647,6 +8681,7 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
+@@ -8647,6 +8702,7 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
  	int r;
  
  	vcpu->run->exit_reason = KVM_EXIT_UNKNOWN;
@@ -99,7 +125,7 @@ index 56a19a726..f3ee8a04f 100644
  
  	for (;;) {
  		/*
-@@ -8657,9 +8692,12 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
+@@ -8657,9 +8713,12 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
  		 */
  		vcpu->arch.at_instruction_boundary = false;
  		if (kvm_vcpu_running(vcpu)) {
