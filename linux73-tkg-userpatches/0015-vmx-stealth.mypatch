@@ -17,10 +17,10 @@ Design notes:
 - Compensation subtracts the host interval, scaled into the guest
   domain, from the TSC offset (adjust_tsc_offset_guest(), since the
   host helper WARNs on negative adjustments under TSC scaling).
-- Intervals over ~100 us are discarded: they are blocking in disguise
-  (major page faults, preemption, scheduling delays), not exit
-  handling, and hiding them would skew this vCPU's TSC against the
-  others.
+- Intervals over ~100 us are clamped to the cap: the excess is
+  blocking in disguise (major page faults, preemption, scheduling
+  delays), not exit handling, and hiding it in full would skew this
+  vCPU's TSC against the others.
 - Never hides blocking sleeps (HLT etc.), never crosses the
   kernel/userspace boundary (emulated device timing unchanged),
   never touches nested (L2) or hardware-protected TSC state.
@@ -28,8 +28,8 @@ Design notes:
 Signed-off-by: dmfrpro <dmfr2021y@gmail.com>
 ---
  arch/x86/include/asm/kvm_host.h |  1 +
- arch/x86/kvm/x86.c              | 59 +++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 60 insertions(+)
+ arch/x86/kvm/x86.c              | 58 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 59 insertions(+)
 
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 index e97f2ef6d..5ac55e01c 100644
@@ -44,10 +44,10 @@ index e97f2ef6d..5ac55e01c 100644
  	u64 last_host_tsc;
  	u64 tsc_offset_adjustment;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index 56a19a726..836625ce4 100644
+index 56a19a726..cd16f62bd 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -8058,6 +8058,59 @@ static void kvm_vcpu_reload_apic_access_page(struct kvm_vcpu *vcpu)
+@@ -8058,6 +8058,58 @@ static void kvm_vcpu_reload_apic_access_page(struct kvm_vcpu *vcpu)
   * exiting to the userspace.  Otherwise, the value will be returned to the
   * userspace.
   */
@@ -66,10 +66,11 @@ index 56a19a726..836625ce4 100644
 + * hides blocking sleeps (HLT etc.), and never crosses the
 + * kernel/userspace boundary, so emulated device timing is unchanged.
 + *
-+ * Intervals longer than STEALTH_MAX_HIDE_CYCLES are not exit handling
-+ * but blocking in disguise (major page faults, vCPU preemption or other
-+ * scheduling delays); hiding them would freeze this vCPU's TSC while
-+ * the others advance, so they are deliberately left visible.
++ * Intervals longer than STEALTH_MAX_HIDE_CYCLES are not pure exit
++ * handling: they include blocking in disguise (major page faults,
++ * vCPU preemption or other scheduling delays).  Compensation is
++ * clamped to the cap instead of hiding the whole interval, so the
++ * excess stays visible and the per-event TSC skew stays bounded.
 + */
 +#define STEALTH_MAX_HIDE_CYCLES	300000ULL /* ~100 us at 3 GHz */
 +
@@ -89,9 +90,7 @@ index 56a19a726..836625ce4 100644
 +	if (now < t_exit)
 +		return;
 +
-+	delta = now - t_exit;
-+	if (delta > STEALTH_MAX_HIDE_CYCLES)
-+		return;
++	delta = min(now - t_exit, STEALTH_MAX_HIDE_CYCLES);
 +
 +	/*
 +	 * Move the guest TSC back by the host interval, scaled into the
@@ -107,7 +106,7 @@ index 56a19a726..836625ce4 100644
  static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
  {
  	int r;
-@@ -8378,7 +8431,9 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
+@@ -8378,7 +8430,9 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
  		WARN_ON_ONCE((kvm_vcpu_apicv_activated(vcpu) != kvm_vcpu_apicv_active(vcpu)) &&
  			     (kvm_get_apic_mode(vcpu) != LAPIC_MODE_DISABLED));
  
@@ -117,7 +116,7 @@ index 56a19a726..836625ce4 100644
  		if (likely(exit_fastpath != EXIT_FASTPATH_REENTER_GUEST))
  			break;
  
-@@ -8647,6 +8702,7 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
+@@ -8647,6 +8701,7 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
  	int r;
  
  	vcpu->run->exit_reason = KVM_EXIT_UNKNOWN;
@@ -125,7 +124,7 @@ index 56a19a726..836625ce4 100644
  
  	for (;;) {
  		/*
-@@ -8657,9 +8713,12 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
+@@ -8657,9 +8712,12 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
  		 */
  		vcpu->arch.at_instruction_boundary = false;
  		if (kvm_vcpu_running(vcpu)) {
