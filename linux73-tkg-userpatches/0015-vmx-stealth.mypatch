@@ -17,17 +17,19 @@ Fix over original patch:
 Ported from original patch by dmfrpro for Linux 6.19.
 Rebased on Linux 7.3.6: the MSR_IA32_TSC read path moved from
 arch/x86/kvm/x86.c to arch/x86/kvm/msrs.c.
-Cleanup: reuse upstream kvm_scale_tsc (exported via
-EXPORT_SYMBOL_FOR_KVM_INTERNAL) instead of duplicated scaling
-helpers in vmx.c.
+Cleanup: reuse upstream kvm_scale_tsc (now exported) instead of
+duplicated scaling helpers in vmx.c.
+UMWAIT/TPAUSE emulate a real scaled wait (deadline from EDX:EAX,
+host sleep x8, 1 ms slices, wakeup on pending events) instead of
+a bare NOP, so waits stay consistent with the slowed guest TSC.
 
 Signed-off-by: dmfrpro <dmfr2021y@gmail.com>
 ---
- arch/x86/kvm/msrs.c    |  5 +++++
- arch/x86/kvm/vmx/vmx.c | 43 +++++++++++++++++++++++++++++++++++++++++--
- arch/x86/kvm/vmx/vmx.h |  4 ++--
+ arch/x86/kvm/msrs.c    |  5 +++
+ arch/x86/kvm/vmx/vmx.c | 93 ++++++++++++++++++++++++++++++++++++++++++++++++--
+ arch/x86/kvm/vmx/vmx.h |  4 +--
  arch/x86/kvm/x86.c     |  1 +
- 4 files changed, 49 insertions(+), 4 deletions(-)
+ 4 files changed, 99 insertions(+), 4 deletions(-)
 
 diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
 index dd3bb0487..edb8c0eed 100644
@@ -46,10 +48,18 @@ index dd3bb0487..edb8c0eed 100644
  		break;
  	}
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
-index 3d96c3481..e71167f7b 100644
+index 3d96c3481..a373f7f4c 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -4646,11 +4646,13 @@ static u32 vmx_exec_control(struct vcpu_vmx *vmx)
+@@ -23,6 +23,7 @@
+ #include <linux/mm.h>
+ #include <linux/objtool.h>
+ #include <linux/sched.h>
++#include <linux/sched/signal.h>
+ #include <linux/sched/smt.h>
+ #include <linux/slab.h>
+ #include <linux/tboot.h>
+@@ -4646,11 +4647,13 @@ static u32 vmx_exec_control(struct vcpu_vmx *vmx)
  	 * Not used by KVM, but fully supported for nesting, i.e. are allowed in
  	 * vmcs12 and propagated to vmcs02 when set in vmcs12.
  	 */
@@ -65,7 +75,7 @@ index 3d96c3481..e71167f7b 100644
  	/* INTR_WINDOW_EXITING and NMI_WINDOW_EXITING are toggled dynamically */
  	exec_control &= ~(CPU_BASED_INTR_WINDOW_EXITING |
  			  CPU_BASED_NMI_WINDOW_EXITING);
-@@ -6282,6 +6284,39 @@ static int handle_notify(struct kvm_vcpu *vcpu)
+@@ -6282,6 +6285,88 @@ static int handle_notify(struct kvm_vcpu *vcpu)
  	return __vt_handle_notify(vcpu, exit_qual);
  }
  
@@ -92,20 +102,69 @@ index 3d96c3481..e71167f7b 100644
 +	return handle_rdtsc(vcpu);
 +}
 +
++/* Max host sleep per wait iteration: bounds cross-vCPU store-wake latency. */
++#define VMX_STEALTH_WAIT_SLICE_NS 1000000ULL /* 1 ms */
++
++static int handle_wait_deadline(struct kvm_vcpu *vcpu)
++{
++	u64 ratio = vcpu->arch.tsc_scaling_ratio;
++	u64 div = 1;
++	u32 khz = vcpu->arch.virtual_tsc_khz;
++	u64 deadline = ((u64)vcpu->arch.regs[VCPU_REGS_RDX] << 32) |
++		       (u32)vcpu->arch.regs[VCPU_REGS_RAX];
++
++	if (vmx_get_cpl(vcpu) != 0 || !is_protmode(vcpu)) {
++		ratio /= 8;
++		div = 8;
++	}
++
++	if (!khz)
++		return skip_emulated_instruction(vcpu);
++
++	for (;;) {
++		u64 now_g = kvm_scale_tsc(rdtsc(), ratio) + vcpu->arch.tsc_offset;
++		u64 max_ticks, ns;
++		ktime_t t;
++
++		if (deadline <= now_g)
++			break;
++
++		/* Pending event: deliver it now, like hardware waking early. */
++		if (kvm_arch_vcpu_runnable(vcpu) ||
++		    kvm_cpu_has_pending_timer(vcpu) ||
++		    signal_pending(current) ||
++		    kvm_check_request(KVM_REQ_UNBLOCK, vcpu))
++			break;
++
++		/* Sleep at most one slice (~1 ms guest time), then re-evaluate. */
++		max_ticks = (u64)khz / div + 1;
++		if (deadline - now_g > max_ticks)
++			now_g = deadline - max_ticks;
++		ns = (deadline - now_g) * 1000000ULL * div / khz;
++
++		t = ns_to_ktime(ns);
++		set_current_state(TASK_INTERRUPTIBLE);
++		schedule_hrtimeout(&t, HRTIMER_MODE_REL);
++		__set_current_state(TASK_RUNNING);
++	}
++
++	return skip_emulated_instruction(vcpu);
++}
++
 +static int handle_umwait(struct kvm_vcpu *vcpu)
 +{
-+	return skip_emulated_instruction(vcpu);
++	return handle_wait_deadline(vcpu);
 +}
 +
 +static int handle_tpause(struct kvm_vcpu *vcpu)
 +{
-+	return skip_emulated_instruction(vcpu);
++	return handle_wait_deadline(vcpu);
 +}
 +
  static int vmx_get_msr_imm_reg(struct kvm_vcpu *vcpu)
  {
  	return vmx_get_instr_info_reg(vmcs_read32(VMX_INSTRUCTION_INFO));
-@@ -6357,6 +6392,10 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+@@ -6357,6 +6442,10 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
  	[EXIT_REASON_ENCLS]		      = handle_encls,
  	[EXIT_REASON_BUS_LOCK]                = vt_handle_bus_lock_vmexit,
  	[EXIT_REASON_NOTIFY]		      = handle_notify,
